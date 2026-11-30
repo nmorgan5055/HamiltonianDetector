@@ -7,6 +7,19 @@ from PySide6.QtGui import QColor, QFontMetrics
 
 
 # ---------------------------------------------------------------------------
+# Theme default colours
+# ---------------------------------------------------------------------------
+
+LIGHT_NODE_FILL = "#ffffff"
+LIGHT_NODE_OUTLINE = "#000000"
+LIGHT_EDGE = "#000000"
+
+DARK_NODE_FILL = "#2b2b3b"
+DARK_NODE_OUTLINE = "#aaaaaa"
+DARK_EDGE = "#aaaaaa"
+
+
+# ---------------------------------------------------------------------------
 # Node
 # ---------------------------------------------------------------------------
 
@@ -15,14 +28,17 @@ class Node:
 
     _id_counter: int = 0
 
-    def __init__(self, x: float, y: float, name: str = "") -> None:
+    def __init__(
+        self, x: float, y: float, name: str = "", dark: bool = False
+    ) -> None:
         Node._id_counter += 1
         self.id: int = Node._id_counter
         self.name: str = name if name else f"n{self.id}"
         self.x: float = x
         self.y: float = y
-        self.outline_color: QColor = QColor("#000000")
-        self.fill_color: QColor = QColor("#ffffff")
+        self.outline_color: QColor = QColor()
+        self.fill_color: QColor = QColor()
+        self.apply_theme_defaults(dark)
 
     # ------------------------------------------------------------------
     # Geometry
@@ -52,26 +68,33 @@ class Node:
 
     def text_color(self) -> QColor:
         """
-        Return black or white for the label, chosen by the perceived luminance
-        of the node fill so that text is always legible (WCAG relative formula).
+        Return black or white for the label, chosen by the perceived
+        brightness of the fill (ITU-R BT.601 luma) so text stays legible.
         """
         r = self.fill_color.red()
         g = self.fill_color.green()
         b = self.fill_color.blue()
-        luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        return QColor("#000000") if luminance > 128 else QColor("#ffffff")
+        luma = 0.299 * r + 0.587 * g + 0.114 * b
+        return QColor("#000000") if luma > 128 else QColor("#ffffff")
 
-    # ------------------------------------------------------------------
-    # Dark-mode defaults (applied when the node is first placed)
-    # ------------------------------------------------------------------
+    def apply_theme_defaults(self, dark: bool) -> None:
+        if dark:
+            self.fill_color = QColor(DARK_NODE_FILL)
+            self.outline_color = QColor(DARK_NODE_OUTLINE)
+        else:
+            self.fill_color = QColor(LIGHT_NODE_FILL)
+            self.outline_color = QColor(LIGHT_NODE_OUTLINE)
 
-    def apply_dark_defaults(self) -> None:
-        self.fill_color = QColor("#2b2b3b")
-        self.outline_color = QColor("#aaaaaa")
-
-    def apply_light_defaults(self) -> None:
-        self.fill_color = QColor("#ffffff")
-        self.outline_color = QColor("#000000")
+    def has_theme_defaults(self, dark: bool) -> bool:
+        """True if the node still uses the default colours of that theme."""
+        fill, outline = (
+            (DARK_NODE_FILL, DARK_NODE_OUTLINE) if dark
+            else (LIGHT_NODE_FILL, LIGHT_NODE_OUTLINE)
+        )
+        return (
+            self.fill_color == QColor(fill)
+            and self.outline_color == QColor(outline)
+        )
 
     # ------------------------------------------------------------------
     # Dunder
@@ -90,38 +113,63 @@ class Edge:
 
     _id_counter: int = 0
 
-    def __init__(self, source: Node, target: Node) -> None:
+    def __init__(self, source: Node, target: Node, dark: bool = False) -> None:
         Edge._id_counter += 1
         self.id: int = Edge._id_counter
         self.source: Node = source
         self.target: Node = target
         self.name: str = ""
-        self.color: QColor = QColor("#000000")
+        self.color: QColor = QColor()
+        self.apply_theme_defaults(dark)
         # None  → follow the canvas-level global setting
         # True  → always directed, regardless of global setting
         # False → always undirected, regardless of global setting
         self.directed_override: Optional[bool] = None
 
     # ------------------------------------------------------------------
+    # Colour helpers
+    # ------------------------------------------------------------------
+
+    def apply_theme_defaults(self, dark: bool) -> None:
+        self.color = QColor(DARK_EDGE if dark else LIGHT_EDGE)
+
+    def has_theme_defaults(self, dark: bool) -> bool:
+        return self.color == QColor(DARK_EDGE if dark else LIGHT_EDGE)
+
+    # ------------------------------------------------------------------
     # Geometry
     # ------------------------------------------------------------------
 
-    def midpoint(self) -> tuple[float, float]:
-        """Return the midpoint of the straight line between source and target."""
-        return (
-            (self.source.x + self.target.x) / 2,
-            (self.source.y + self.target.y) / 2,
-        )
+    def endpoints(self, offset: float = 0.0) -> tuple[float, float, float, float]:
+        """
+        Centre-to-centre line, shifted *offset* pixels to the right of the
+        direction of travel.  A non-zero offset is used to separate an edge
+        from its reverse twin (A→B drawn alongside B→A).
+        """
+        x1, y1 = self.source.x, self.source.y
+        x2, y2 = self.target.x, self.target.y
+        if offset:
+            length = math.hypot(x2 - x1, y2 - y1)
+            if length:
+                # Right-hand normal in screen coordinates (y grows downward).
+                nx = -(y2 - y1) / length * offset
+                ny = (x2 - x1) / length * offset
+                x1, y1, x2, y2 = x1 + nx, y1 + ny, x2 + nx, y2 + ny
+        return x1, y1, x2, y2
+
+    def midpoint(self, offset: float = 0.0) -> tuple[float, float]:
+        """Return the midpoint of the (possibly offset) edge line."""
+        x1, y1, x2, y2 = self.endpoints(offset)
+        return (x1 + x2) / 2, (y1 + y2) / 2
 
     def contains_point(
-        self, x: float, y: float, threshold: float = 8.0
+        self, x: float, y: float, threshold: float = 8.0, offset: float = 0.0
     ) -> bool:
         """
         Return True if (x, y) is within *threshold* pixels of the edge line
         segment.  Uses the standard point-to-segment distance formula.
         """
-        x1, y1 = self.source.x, self.source.y
-        x2, y2 = self.target.x, self.target.y
+        x1, y1, x2, y2 = self.endpoints(offset)
 
         dx, dy = x2 - x1, y2 - y1
         length_sq = dx * dx + dy * dy
@@ -141,8 +189,10 @@ class Edge:
     # ------------------------------------------------------------------
 
     def __repr__(self) -> str:
-        arrow = "->" if self.directed_override else "--"
+        direction = {None: "global", True: "directed", False: "undirected"}[
+            self.directed_override
+        ]
         return (
-            f"Edge(id={self.id}, {self.source.name!r} {arrow} {self.target.name!r},"
-            f" name={self.name!r})"
+            f"Edge(id={self.id}, {self.source.name!r} -> {self.target.name!r},"
+            f" name={self.name!r}, direction={direction})"
         )

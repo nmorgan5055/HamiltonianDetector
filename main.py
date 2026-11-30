@@ -3,13 +3,17 @@ from __future__ import annotations
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel,
-    QMainWindow, QPushButton, QComboBox, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    QPushButton, QComboBox, QVBoxLayout, QWidget,
 )
 
 from canvas import GraphCanvas
+
+#: Search budget for the solver; beyond this we report "gave up" rather
+#: than freeze the UI.  Roughly a few seconds of work.
+MAX_SEARCH_STATES = 400_000
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +71,15 @@ QComboBox QAbstractItemView {
 QLabel {
     color: #1a1a1a;
 }
+QPushButton#primary {
+    background-color: #16a34a;
+    border-color: #15803d;
+    color: #ffffff;
+    font-weight: bold;
+}
+QPushButton#primary:hover {
+    background-color: #15803d;
+}
 """
 
 _DARK_STYLE = """
@@ -120,6 +133,15 @@ QComboBox QAbstractItemView {
 QLabel {
     color: #cdd6f4;
 }
+QPushButton#primary {
+    background-color: #a6e3a1;
+    border-color: #a6e3a1;
+    color: #1e1e2e;
+    font-weight: bold;
+}
+QPushButton#primary:hover {
+    background-color: #94d68f;
+}
 """
 
 
@@ -156,8 +178,16 @@ class MainWindow(QMainWindow):
 
         # Canvas
         self.canvas = GraphCanvas()
-        self.canvas.directionality_changed.connect(self._sync_direction_controls)
+        self.canvas.graph_changed.connect(self._on_graph_changed)
         root.addWidget(self.canvas, stretch=1)
+
+        self.statusBar().showMessage(
+            "Build a graph, then press Find Cycle (Ctrl+R)."
+        )
+
+        # Keyboard shortcuts for modes
+        for key, mode in (("N", "node"), ("E", "edge"), ("M", "move")):
+            QShortcut(QKeySequence(key), self, lambda m=mode: self._set_mode(m))
 
         self._apply_theme(dark=False)
 
@@ -179,12 +209,13 @@ class MainWindow(QMainWindow):
         self.btn_edge = QPushButton("Edge")
         self.btn_move = QPushButton("Move")
 
-        for btn, mode in (
-            (self.btn_node, "node"),
-            (self.btn_edge, "edge"),
-            (self.btn_move, "move"),
+        for btn, mode, key in (
+            (self.btn_node, "node", "N"),
+            (self.btn_edge, "edge", "E"),
+            (self.btn_move, "move", "M"),
         ):
             btn.setCheckable(True)
+            btn.setToolTip(f"{btn.text()} mode ({key})")
             btn.setMinimumWidth(58)
             btn.clicked.connect(lambda _checked, m=mode: self._set_mode(m))
             layout.addWidget(btn)
@@ -221,6 +252,20 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_dark)
 
         layout.addStretch()
+
+        # ── Graph actions ────────────────────────────────────────────────
+        self.btn_clear = QPushButton("Clear")
+        self.btn_clear.setToolTip("Remove all nodes and edges")
+        self.btn_clear.clicked.connect(self._clear_graph)
+        layout.addWidget(self.btn_clear)
+
+        self.btn_find = QPushButton("Find Cycle")
+        self.btn_find.setObjectName("primary")
+        self.btn_find.setShortcut(QKeySequence("Ctrl+R"))
+        self.btn_find.setToolTip("Search for a Hamiltonian cycle (Ctrl+R)")
+        self.btn_find.clicked.connect(self._find_cycle)
+        layout.addWidget(self.btn_find)
+
         return bar
 
     # ------------------------------------------------------------------
@@ -242,22 +287,61 @@ class MainWindow(QMainWindow):
         self.canvas.set_global_directed(directed)
 
     def _sync_direction_controls(self) -> None:
-        """Called whenever edges are added/removed or overrides change."""
+        """Mirror the canvas's direction state in the toolbar."""
         mixed = self.canvas.has_mixed_directionality()
         self.dir_combo.setEnabled(not mixed)
         self.btn_all_directed.setVisible(mixed)
         self.btn_all_undirected.setVisible(mixed)
+        # Sync the combo without re-triggering _on_direction_combo_changed
+        self.dir_combo.blockSignals(True)
+        self.dir_combo.setCurrentIndex(
+            self.dir_combo.findData(self.canvas.global_directed)
+        )
+        self.dir_combo.blockSignals(False)
 
     def _force_all(self, directed: bool) -> None:
         """Resolve a mixed state by forcing every edge to one direction."""
         self.canvas.force_all_directed(directed)
-        # Sync the combo without triggering the signal again
-        self.dir_combo.blockSignals(True)
-        self.dir_combo.setCurrentIndex(1 if directed else 0)
-        self.dir_combo.blockSignals(False)
-        self.dir_combo.setEnabled(True)
-        self.btn_all_directed.setVisible(False)
-        self.btn_all_undirected.setVisible(False)
+
+    # ------------------------------------------------------------------
+    # Slots: graph actions
+    # ------------------------------------------------------------------
+
+    def _on_graph_changed(self) -> None:
+        self._sync_direction_controls()
+        n, m = len(self.canvas.nodes), len(self.canvas.edges)
+        self.statusBar().showMessage(
+            f"{n} node{'s' * (n != 1)}, {m} edge{'s' * (m != 1)}"
+        )
+
+    def _clear_graph(self) -> None:
+        if not self.canvas.nodes:
+            return
+        answer = QMessageBox.question(
+            self, "Clear graph", "Remove all nodes and edges?"
+        )
+        if answer == QMessageBox.Yes:
+            self.canvas.clear()
+
+    def _find_cycle(self) -> None:
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result = self.canvas.find_hamiltonian_cycle(MAX_SEARCH_STATES)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        name = self.canvas.node_name
+        if result.found:
+            order = [name(i) for i in result.cycle] + [name(result.cycle[0])]
+            self.statusBar().showMessage(
+                "\u2714 Hamiltonian cycle found: " + " \u2192 ".join(order)
+            )
+        else:
+            reason = result.reason
+            if result.culprit is not None:
+                reason = reason.replace("{v}", f"Node {name(result.culprit)!r}")
+            prefix = "? Inconclusive" if result.gave_up else "\u2718 No Hamiltonian cycle"
+            self.statusBar().showMessage(f"{prefix}: {reason}")
 
     # ------------------------------------------------------------------
     # Slot: dark mode
