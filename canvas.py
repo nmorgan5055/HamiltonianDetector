@@ -3,16 +3,37 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from PySide6.QtCore import Qt, QPoint, QPointF, Signal
+from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF,
 )
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
-    QLabel, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget,
+    QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QLineEdit, QMenu, QMessageBox, QPushButton, QWidget,
 )
 
 from classes import Edge, Node
+from hamiltonian import HamiltonianResult, find_hamiltonian_cycle
+
+
+# ---------------------------------------------------------------------------
+# Shared dialog helpers
+# ---------------------------------------------------------------------------
+
+def _style_color_button(btn: QPushButton, color: QColor) -> None:
+    """Show *color* as the button's background, with readable text."""
+    text_hex = "#000000" if color.lightnessF() > 0.5 else "#ffffff"
+    btn.setText(color.name())
+    btn.setStyleSheet(
+        f"background-color: {color.name()}; color: {text_hex}; min-width: 90px;"
+    )
+
+
+def _ok_cancel(dialog: QDialog) -> QDialogButtonBox:
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    return buttons
 
 
 # ---------------------------------------------------------------------------
@@ -22,65 +43,58 @@ from classes import Edge, Node
 class NodeDialog(QDialog):
     """Modal dialog for editing a node's name and colours."""
 
-    def __init__(self, node: Node, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, node: Node, all_nodes: list[Node], parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
         self.node = node
+        self.all_nodes = all_nodes
         self.setWindowTitle("Edit Node")
         self._outline_color = QColor(node.outline_color)
         self._fill_color = QColor(node.fill_color)
 
-        layout = QVBoxLayout(self)
+        form = QFormLayout(self)
 
-        # Name
-        name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("Name:"))
         self.name_edit = QLineEdit(node.name)
-        name_row.addWidget(self.name_edit)
-        layout.addLayout(name_row)
+        self.name_edit.selectAll()
+        form.addRow("Name:", self.name_edit)
 
-        # Outline colour
-        outline_row = QHBoxLayout()
-        outline_row.addWidget(QLabel("Outline colour:"))
         self.outline_btn = QPushButton()
-        self._refresh_btn(self.outline_btn, self._outline_color)
+        _style_color_button(self.outline_btn, self._outline_color)
         self.outline_btn.clicked.connect(self._pick_outline)
-        outline_row.addWidget(self.outline_btn)
-        layout.addLayout(outline_row)
+        form.addRow("Outline colour:", self.outline_btn)
 
-        # Fill colour
-        fill_row = QHBoxLayout()
-        fill_row.addWidget(QLabel("Fill colour:"))
         self.fill_btn = QPushButton()
-        self._refresh_btn(self.fill_btn, self._fill_color)
+        _style_color_button(self.fill_btn, self._fill_color)
         self.fill_btn.clicked.connect(self._pick_fill)
-        fill_row.addWidget(self.fill_btn)
-        layout.addLayout(fill_row)
+        form.addRow("Fill colour:", self.fill_btn)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    # ------------------------------------------------------------------
-
-    def _refresh_btn(self, btn: QPushButton, color: QColor) -> None:
-        text_hex = "#000000" if color.lightnessF() > 0.5 else "#ffffff"
-        btn.setText(color.name())
-        btn.setStyleSheet(
-            f"background-color: {color.name()}; color: {text_hex}; min-width: 90px;"
-        )
+        form.addRow(_ok_cancel(self))
 
     def _pick_outline(self) -> None:
         c = QColorDialog.getColor(self._outline_color, self)
         if c.isValid():
             self._outline_color = c
-            self._refresh_btn(self.outline_btn, c)
+            _style_color_button(self.outline_btn, c)
 
     def _pick_fill(self) -> None:
         c = QColorDialog.getColor(self._fill_color, self)
         if c.isValid():
             self._fill_color = c
-            self._refresh_btn(self.fill_btn, c)
+            _style_color_button(self.fill_btn, c)
+
+    def accept(self) -> None:
+        """Reject duplicate names: nodes are identified by name elsewhere."""
+        text = self.name_edit.text().strip()
+        if text and any(
+            n is not self.node and n.name == text for n in self.all_nodes
+        ):
+            QMessageBox.warning(
+                self, "Duplicate name", f"Another node is already named {text!r}."
+            )
+            self.name_edit.setFocus()
+            return
+        super().accept()
 
     def apply(self) -> None:
         """Write validated dialog values back to the node."""
@@ -102,87 +116,70 @@ class EdgeDialog(QDialog):
         self,
         edge: Edge,
         all_nodes: list[Node],
+        all_edges: list[Edge],
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.edge = edge
         self.all_nodes = all_nodes
+        self.all_edges = all_edges
         self.setWindowTitle("Edit Edge")
         self._color = QColor(edge.color)
 
-        layout = QVBoxLayout(self)
+        form = QFormLayout(self)
 
-        # Name
-        name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("Name:"))
         self.name_edit = QLineEdit(edge.name)
-        name_row.addWidget(self.name_edit)
-        layout.addLayout(name_row)
+        form.addRow("Name:", self.name_edit)
 
-        # Colour
-        color_row = QHBoxLayout()
-        color_row.addWidget(QLabel("Colour:"))
         self.color_btn = QPushButton()
-        self._refresh_btn(self.color_btn, self._color)
+        _style_color_button(self.color_btn, self._color)
         self.color_btn.clicked.connect(self._pick_color)
-        color_row.addWidget(self.color_btn)
-        layout.addLayout(color_row)
+        form.addRow("Colour:", self.color_btn)
 
-        # Source node
-        src_row = QHBoxLayout()
-        src_row.addWidget(QLabel("From:"))
-        self.src_combo = QComboBox()
-        for n in all_nodes:
-            self.src_combo.addItem(n.name, n)
-        self.src_combo.setCurrentIndex(all_nodes.index(edge.source))
-        src_row.addWidget(self.src_combo)
-        layout.addLayout(src_row)
+        self.src_combo = self._node_combo(edge.source)
+        form.addRow("From:", self.src_combo)
 
-        # Target node
-        tgt_row = QHBoxLayout()
-        tgt_row.addWidget(QLabel("To:"))
-        self.tgt_combo = QComboBox()
-        for n in all_nodes:
-            self.tgt_combo.addItem(n.name, n)
-        self.tgt_combo.setCurrentIndex(all_nodes.index(edge.target))
-        tgt_row.addWidget(self.tgt_combo)
-        layout.addLayout(tgt_row)
+        self.tgt_combo = self._node_combo(edge.target)
+        form.addRow("To:", self.tgt_combo)
 
-        # Direction override
-        dir_row = QHBoxLayout()
-        dir_row.addWidget(QLabel("Direction:"))
         self.dir_combo = QComboBox()
         self.dir_combo.addItem("Follow global", None)
         self.dir_combo.addItem("Force directed", True)
         self.dir_combo.addItem("Force undirected", False)
-        if edge.directed_override is None:
-            self.dir_combo.setCurrentIndex(0)
-        elif edge.directed_override:
-            self.dir_combo.setCurrentIndex(1)
-        else:
-            self.dir_combo.setCurrentIndex(2)
-        dir_row.addWidget(self.dir_combo)
-        layout.addLayout(dir_row)
+        self.dir_combo.setCurrentIndex(self.dir_combo.findData(edge.directed_override))
+        form.addRow("Direction:", self.dir_combo)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        form.addRow(_ok_cancel(self))
 
-    # ------------------------------------------------------------------
-
-    def _refresh_btn(self, btn: QPushButton, color: QColor) -> None:
-        text_hex = "#000000" if color.lightnessF() > 0.5 else "#ffffff"
-        btn.setText(color.name())
-        btn.setStyleSheet(
-            f"background-color: {color.name()}; color: {text_hex}; min-width: 90px;"
-        )
+    def _node_combo(self, current: Node) -> QComboBox:
+        combo = QComboBox()
+        for n in self.all_nodes:
+            combo.addItem(n.name, n)
+        combo.setCurrentIndex(self.all_nodes.index(current))
+        return combo
 
     def _pick_color(self) -> None:
         c = QColorDialog.getColor(self._color, self)
         if c.isValid():
             self._color = c
-            self._refresh_btn(self.color_btn, c)
+            _style_color_button(self.color_btn, c)
+
+    def accept(self) -> None:
+        """Refuse self-loops and duplicate edges."""
+        src = self.src_combo.currentData()
+        tgt = self.tgt_combo.currentData()
+        problem = None
+        if src is tgt:
+            problem = "An edge must connect two different nodes."
+        elif any(
+            e is not self.edge and e.source is src and e.target is tgt
+            for e in self.all_edges
+        ):
+            problem = f"There is already an edge from {src.name} to {tgt.name}."
+        if problem:
+            QMessageBox.warning(self, "Invalid edge", problem)
+            return
+        super().accept()
 
     def apply(self) -> None:
         """Write validated dialog values back to the edge."""
@@ -205,19 +202,24 @@ class GraphCanvas(QWidget):
     -----
     node  — left-click empty canvas space to place a node
     edge  — left-click-drag from one node to another to create an edge;
-            releasing on empty space silently cancels the drag
+            releasing on empty space (or pressing Esc) cancels the drag
     move  — left-click-drag a node to reposition it; edges follow
 
     Right-clicking a node or edge opens a context menu to edit or delete it.
     """
 
-    # Emitted whenever the set of edges or their overrides changes so that
-    # MainWindow can refresh the direction controls.
-    directionality_changed = Signal()
+    # Emitted whenever nodes, edges or edge directions change, so MainWindow
+    # can refresh the direction controls and drop a stale search result.
+    graph_changed = Signal()
 
     # Arrowhead geometry constants
     _ARROW_LEN: int = 14
     _ARROW_HALF_ANGLE: float = math.radians(25)
+    # How far an edge and its reverse twin are pushed apart, in pixels.
+    _TWIN_OFFSET: float = 7.0
+
+    _HIGHLIGHT_LIGHT = QColor("#16a34a")
+    _HIGHLIGHT_DARK = QColor("#a6e3a1")
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -237,6 +239,10 @@ class GraphCanvas(QWidget):
         self._moving_node: Optional[Node] = None
         self._move_offset: QPointF = QPointF(0.0, 0.0)
 
+        # Last Hamiltonian cycle found (cleared whenever the graph changes)
+        self._cycle_edge_ids: set[int] = set()
+        self._cycle_node_ids: set[int] = set()
+
         self._font = QFont("Arial", 10)
 
         self.setMinimumSize(640, 480)
@@ -249,27 +255,31 @@ class GraphCanvas(QWidget):
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
-        # Clear any in-progress interaction
-        self._drag_source = None
-        self._drag_pos = None
-        self._moving_node = None
-        self.update()
+        self._cancel_interaction()
 
     def set_dark_mode(self, enabled: bool) -> None:
+        """
+        Switch theme.  Nodes and edges still wearing the previous theme's
+        default colours are recoloured; customised colours are kept.
+        """
+        if enabled != self.dark_mode:
+            for item in (*self.nodes, *self.edges):
+                if item.has_theme_defaults(self.dark_mode):
+                    item.apply_theme_defaults(enabled)
         self.dark_mode = enabled
         self.update()
 
     def set_global_directed(self, directed: bool) -> None:
-        self.global_directed = directed
-        self.update()
+        if directed != self.global_directed:
+            self.global_directed = directed
+            self._graph_changed()
 
     def force_all_directed(self, directed: bool) -> None:
         """Clear all per-edge overrides and set the global flag uniformly."""
         for edge in self.edges:
             edge.directed_override = None
         self.global_directed = directed
-        self.directionality_changed.emit()
-        self.update()
+        self._graph_changed()
 
     def has_mixed_directionality(self) -> bool:
         """
@@ -277,22 +287,75 @@ class GraphCanvas(QWidget):
         directionality (i.e. the graph is a mix of directed and undirected
         edges after applying per-edge overrides).
         """
-        if not self.edges:
-            return False
-        effective = {self._edge_is_directed(e) for e in self.edges}
-        return len(effective) > 1
+        return len({self.edge_is_directed(e) for e in self.edges}) > 1
+
+    def edge_is_directed(self, edge: Edge) -> bool:
+        if edge.directed_override is not None:
+            return edge.directed_override
+        return self.global_directed
+
+    def clear(self) -> None:
+        """Remove every node and edge."""
+        self._cancel_interaction()
+        self.nodes.clear()
+        self.edges.clear()
+        self._graph_changed()
+
+    def find_hamiltonian_cycle(self, max_states: int) -> HamiltonianResult:
+        """Run the solver on the current graph and highlight any cycle found."""
+        index = {node.id: i for i, node in enumerate(self.nodes)}
+        triples = [
+            (index[e.source.id], index[e.target.id], self.edge_is_directed(e))
+            for e in self.edges
+        ]
+        result = find_hamiltonian_cycle(len(self.nodes), triples, max_states)
+
+        self._clear_highlight()
+        if result.found:
+            self._cycle_node_ids = {self.nodes[i].id for i in result.cycle}
+            self._cycle_edge_ids = {self.edges[i].id for i in result.edges}
+        self.update()
+        return result
+
+    def node_name(self, index: int) -> str:
+        return self.nodes[index].name
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _graph_changed(self) -> None:
+        self._clear_highlight()
+        self.graph_changed.emit()
+        self.update()
+
+    def _clear_highlight(self) -> None:
+        self._cycle_edge_ids.clear()
+        self._cycle_node_ids.clear()
+
+    def _cancel_interaction(self) -> None:
+        self._drag_source = None
+        self._drag_pos = None
+        self._moving_node = None
+        self.update()
+
     def _fm(self) -> QFontMetrics:
         return QFontMetrics(self._font)
 
-    def _edge_is_directed(self, edge: Edge) -> bool:
-        if edge.directed_override is not None:
-            return edge.directed_override
-        return self.global_directed
+    def _highlight_color(self) -> QColor:
+        return self._HIGHLIGHT_DARK if self.dark_mode else self._HIGHLIGHT_LIGHT
+
+    def _find_edge(self, source: Node, target: Node) -> Optional[Edge]:
+        for e in self.edges:
+            if e.source is source and e.target is target:
+                return e
+        return None
+
+    def _edge_offset(self, edge: Edge) -> float:
+        """Separate an edge from its reverse twin so both stay visible."""
+        if self._find_edge(edge.target, edge.source):
+            return self._TWIN_OFFSET
+        return 0.0
 
     def _node_at(self, x: float, y: float) -> Optional[Node]:
         """Return the topmost node whose circle contains (x, y), or None."""
@@ -310,7 +373,7 @@ class GraphCanvas(QWidget):
         if self._node_at(x, y):
             return None
         for edge in reversed(self.edges):
-            if edge.contains_point(x, y):
+            if edge.contains_point(x, y, offset=self._edge_offset(edge)):
                 return edge
         return None
 
@@ -328,6 +391,9 @@ class GraphCanvas(QWidget):
 
         painter.setFont(self._font)
         fm = self._fm()
+
+        if not self.nodes:
+            self._draw_empty_hint(painter)
 
         # Draw edges beneath nodes
         for edge in self.edges:
@@ -348,11 +414,24 @@ class GraphCanvas(QWidget):
         for node in self.nodes:
             self._draw_node(painter, node, fm)
 
+    def _draw_empty_hint(self, painter: QPainter) -> None:
+        painter.setPen(QColor("#6c7086") if self.dark_mode else QColor("#9ca3af"))
+        hint = (
+            "Click anywhere to add a node"
+            if self.mode == "node"
+            else "Switch to Node mode (N) and click to add nodes"
+        )
+        painter.drawText(QRectF(self.rect()), Qt.AlignCenter, hint)
+
     def _draw_node(self, painter: QPainter, node: Node, fm: QFontMetrics) -> None:
         r = node.radius(fm)
 
+        if node.id in self._cycle_node_ids:
+            outline = QPen(self._highlight_color(), 4)
+        else:
+            outline = QPen(node.outline_color, 2)
         painter.setBrush(QBrush(node.fill_color))
-        painter.setPen(QPen(node.outline_color, 2))
+        painter.setPen(outline)
         painter.drawEllipse(QPointF(node.x, node.y), r, r)
 
         painter.setPen(QPen(node.text_color()))
@@ -362,8 +441,8 @@ class GraphCanvas(QWidget):
         painter.drawText(QPointF(node.x - tw / 2, ty), node.name)
 
     def _draw_edge(self, painter: QPainter, edge: Edge, fm: QFontMetrics) -> None:
-        x1, y1 = edge.source.x, edge.source.y
-        x2, y2 = edge.target.x, edge.target.y
+        offset = self._edge_offset(edge)
+        x1, y1, x2, y2 = edge.endpoints(offset)
 
         # Skip degenerate edges (nodes at identical position)
         dist = math.hypot(x2 - x1, y2 - y1)
@@ -371,25 +450,31 @@ class GraphCanvas(QWidget):
             return
 
         angle = math.atan2(y2 - y1, x2 - x1)
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+
+        # Where the (possibly offset) line crosses each node's circle.
         r1 = edge.source.radius(fm)
         r2 = edge.target.radius(fm)
+        d1 = math.sqrt(max(r1 * r1 - offset * offset, 0.0))
+        d2 = math.sqrt(max(r2 * r2 - offset * offset, 0.0))
+        if d1 + d2 >= dist:
+            return  # circles overlap: nothing visible to draw
 
-        # Offset start/end to node boundaries so lines don't overlap circles
-        sx = x1 + r1 * math.cos(angle)
-        sy = y1 + r1 * math.sin(angle)
-        ex = x2 - r2 * math.cos(angle)
-        ey = y2 - r2 * math.sin(angle)
+        sx, sy = x1 + d1 * cos_a, y1 + d1 * sin_a
+        ex, ey = x2 - d2 * cos_a, y2 - d2 * sin_a
 
-        painter.setPen(QPen(edge.color, 2))
+        highlighted = edge.id in self._cycle_edge_ids
+        color = self._highlight_color() if highlighted else edge.color
+        painter.setPen(QPen(color, 4 if highlighted else 2))
         painter.setBrush(Qt.NoBrush)
         painter.drawLine(QPointF(sx, sy), QPointF(ex, ey))
 
-        if self._edge_is_directed(edge):
-            self._draw_arrowhead(painter, ex, ey, angle, edge.color)
+        if self.edge_is_directed(edge):
+            self._draw_arrowhead(painter, ex, ey, angle, color)
 
         # Label slightly above the midpoint
         if edge.name:
-            mx, my = edge.midpoint()
+            mx, my = edge.midpoint(offset)
             label_color = QColor("#ffffff") if self.dark_mode else QColor("#000000")
             painter.setPen(QPen(label_color))
             tw = fm.horizontalAdvance(edge.name)
@@ -422,7 +507,7 @@ class GraphCanvas(QWidget):
         painter.drawPolygon(QPolygonF([tip, left, right]))
 
     # ------------------------------------------------------------------
-    # Mouse events
+    # Mouse / keyboard events
     # ------------------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:
@@ -432,11 +517,8 @@ class GraphCanvas(QWidget):
         if event.button() == Qt.LeftButton:
             if self.mode == "node":
                 if not self._node_at(x, y):
-                    node = Node(x, y)
-                    if self.dark_mode:
-                        node.apply_dark_defaults()
-                    self.nodes.append(node)
-                    self.update()
+                    self.nodes.append(Node(x, y, dark=self.dark_mode))
+                    self._graph_changed()
 
             elif self.mode == "edge":
                 hit = self._node_at(x, y)
@@ -451,6 +533,7 @@ class GraphCanvas(QWidget):
                     self._move_offset = QPointF(x - hit.x, y - hit.y)
 
         elif event.button() == Qt.RightButton:
+            self._cancel_interaction()
             self._show_context_menu(x, y, event.globalPosition().toPoint())
 
     def mouseMoveEvent(self, event) -> None:
@@ -462,8 +545,11 @@ class GraphCanvas(QWidget):
             self.update()
 
         elif self.mode == "move" and self._moving_node:
-            self._moving_node.x = x - self._move_offset.x()
-            self._moving_node.y = y - self._move_offset.y()
+            # Keep the node's centre inside the canvas.
+            nx = x - self._move_offset.x()
+            ny = y - self._move_offset.y()
+            self._moving_node.x = min(max(nx, 0.0), float(self.width()))
+            self._moving_node.y = min(max(ny, 0.0), float(self.height()))
             self.update()
 
     def mouseReleaseEvent(self, event) -> None:
@@ -471,17 +557,26 @@ class GraphCanvas(QWidget):
 
         if event.button() == Qt.LeftButton:
             if self.mode == "edge" and self._drag_source:
+                source = self._drag_source
                 target = self._node_at(x, y)
-                if target and target is not self._drag_source:
-                    self.edges.append(Edge(self._drag_source, target))
-                    self.directionality_changed.emit()
-                # Cancel the drag regardless of whether an edge was created
-                self._drag_source = None
-                self._drag_pos = None
-                self.update()
+                # Cancel the drag regardless of whether an edge is created
+                self._cancel_interaction()
+                if (
+                    target
+                    and target is not source
+                    and not self._find_edge(source, target)
+                ):
+                    self.edges.append(Edge(source, target, dark=self.dark_mode))
+                    self._graph_changed()
 
             elif self.mode == "move":
                 self._moving_node = None
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            self._cancel_interaction()
+        else:
+            super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
     # Context menu
@@ -500,10 +595,10 @@ class GraphCanvas(QWidget):
             chosen = menu.exec(global_pos)
 
             if chosen == edit_action:
-                dlg = NodeDialog(node, self)
+                dlg = NodeDialog(node, self.nodes, self)
                 if dlg.exec():
                     dlg.apply()
-                    self.update()
+                    self._graph_changed()
 
             elif chosen == delete_action:
                 # Remove all edges connected to this node
@@ -512,8 +607,7 @@ class GraphCanvas(QWidget):
                     if e.source is not node and e.target is not node
                 ]
                 self.nodes.remove(node)
-                self.directionality_changed.emit()
-                self.update()
+                self._graph_changed()
 
         elif edge:
             edit_action = menu.addAction("Edit edge…")
@@ -522,13 +616,11 @@ class GraphCanvas(QWidget):
             chosen = menu.exec(global_pos)
 
             if chosen == edit_action:
-                dlg = EdgeDialog(edge, self.nodes, self)
+                dlg = EdgeDialog(edge, self.nodes, self.edges, self)
                 if dlg.exec():
                     dlg.apply()
-                    self.directionality_changed.emit()
-                    self.update()
+                    self._graph_changed()
 
             elif chosen == delete_action:
                 self.edges.remove(edge)
-                self.directionality_changed.emit()
-                self.update()
+                self._graph_changed()
